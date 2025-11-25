@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>緊急救援工具箱 (SOS PWA)</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bulma/0.9.4/css/bulma.min.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#ff3860">
+    <style>
+        body {
+            min-height: 100vh;
+            background-color: #f5f5f5;
+        }
+
+        .app-container {
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+
+        .card {
+            margin-bottom: 20px;
+            border-radius: 12px;
+            box-shadow: 0 4px 10px rgba(0, 0, 0, 0.1);
+        }
+
+        .coord-box {
+            background: #effaf5;
+            padding: 10px;
+            border-radius: 6px;
+            margin-top: 10px;
+            font-family: monospace;
+        }
+
+        /* 警告橫幅樣式 */
+        #https-warning {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            z-index: 999;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="https-warning" class="notification is-danger has-text-centered is-radiusless">
+        <i class="fas fa-exclamation-triangle"></i>
+        <strong>注意：</strong> 定位與閃光燈功能需要 <strong>HTTPS</strong> 或 <strong>localhost</strong> 才能運作。<br>
+        <small>若您使用 IP (如 192.168.x.x) 或 file:// 開啟將無法使用。</small>
+    </div>
+
+    <section class="hero is-danger is-bold">
+        <div class="hero-body p-4">
+            <div class="container has-text-centered">
+                <h1 class="title is-4" style="margin-top: 20px;"><i class="fas fa-kit-medical"></i> 緊急救援工具</h1>
+                <p class="subtitle is-6">SOS & 定位系統</p>
+            </div>
+        </div>
+    </section>
+
+    <div class="app-container">
+
+        <div class="card">
+            <div class="card-content">
+                <p class="title is-5"><i class="fas fa-map-marker-alt has-text-info"></i> 目前位置</p>
+                <button id="btn-geo" class="button is-info is-fullwidth is-large is-rounded">
+                    <span>取得座標</span>
+                </button>
+                <div id="geo-result" class="coord-box is-hidden">
+                    緯度: <span id="lat">--</span><br>
+                    經度: <span id="lng">--</span>
+                    <br><small class="has-text-grey" id="geo-acc"></small>
+                </div>
+                <p id="geo-error" class="help is-danger is-hidden"></p>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-content">
+                <p class="title is-5"><i class="fas fa-lightbulb has-text-warning"></i> 手電筒</p>
+                <button id="btn-torch" class="button is-warning is-light is-fullwidth is-large is-rounded">
+                    <span class="icon"><i class="fas fa-power-off"></i></span>
+                    <span>開關手電筒</span>
+                </button>
+                <p id="torch-error" class="help is-danger is-hidden"></p>
+                <p class="help is-size-7 mt-2">注意：iPhone (iOS Safari) 因系統限制，無法使用網頁控制閃光燈。</p>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-content">
+                <p class="title is-5"><i class="fas fa-exclamation-triangle has-text-danger"></i> SOS 訊號</p>
+                <button id="btn-sos" class="button is-danger is-outlined is-fullwidth is-large is-rounded">
+                    <span class="icon"><i class="fas fa-bullseye"></i></span>
+                    <span>啟動 SOS 閃光</span>
+                </button>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-content">
+                <p class="title is-5"><i class="fas fa-ambulance has-text-primary"></i> 警笛聲</p>
+                <button id="btn-siren" class="button is-primary is-outlined is-fullwidth is-large is-rounded">
+                    <span class="icon"><i class="fas fa-volume-up"></i></span>
+                    <span>播放警笛</span>
+                </button>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // --- 0. 環境檢查 ---
+        // 檢查是否為安全環境 (HTTPS 或 localhost)
+        if (!window.isSecureContext) {
+            document.getElementById('https-warning').style.display = 'block';
+            console.warn("Not in Secure Context. Geolocation and Camera will fail.");
+        }
+
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('sw.js').catch(console.error);
+        }
+
+        // --- 變數宣告 ---
+        let track = null;
+        let isTorchOn = false;
+        let isSosActive = false;
+
+        // 音效相關
+        let audioCtx = null;
+        let osc = null;
+        let gainNode = null;
+        let sirenInterval = null;
+        let isSirenPlaying = false;
+
+        // --- 輔助函式: 初始化相機 ---
+        async function initCamera() {
+            const errorMsg = document.getElementById('torch-error');
+            errorMsg.classList.add('is-hidden');
+
+            if (track) {
+                // 檢查 track 是否還活著
+                if (track.readyState === 'ended') track = null;
+                else return track;
+            }
+
+            try {
+                // 嘗試取得後置鏡頭
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: "environment" }
+                });
+                track = stream.getVideoTracks()[0];
+
+                // 檢查硬體是否支援 Torch
+                const capabilities = track.getCapabilities();
+                if (!capabilities.torch) {
+                    throw new Error("此裝置不支援網頁控制閃光燈 (或為 iOS)。");
+                }
+                return track;
+            } catch (err) {
+                console.error(err);
+                let msg = "無法存取相機。";
+                if (err.name === 'NotAllowedError') msg = "請允許相機權限以使用手電筒。";
+                if (err.name === 'NotFoundError') msg = "找不到後置鏡頭。";
+                if (!window.isSecureContext) msg = "錯誤：需要 HTTPS 安全連線。";
+
+                // 如果是使用者手動丟出的 Error (iOS 支援問題)
+                if (err.message.includes("不支援")) msg = err.message;
+
+                errorMsg.textContent = msg;
+                errorMsg.classList.remove('is-hidden');
+                return null;
+            }
+        }
+
+        async function toggleTorch(state) {
+            const videoTrack = await initCamera();
+            if (videoTrack) {
+                try {
+                    await videoTrack.applyConstraints({ advanced: [{ torch: state }] });
+                    isTorchOn = state;
+                } catch (e) {
+                    console.error("Torch control failed", e);
+                }
+            }
+        }
+
+        // --- 功能 1: 取得位置 (修正版) ---
+        const btnGeo = document.getElementById('btn-geo');
+        const geoResult = document.getElementById('geo-result');
+        const geoError = document.getElementById('geo-error');
+        const geoAcc = document.getElementById('geo-acc');
+
+        btnGeo.addEventListener('click', () => {
+            btnGeo.classList.add('is-loading');
+            geoError.classList.add('is-hidden');
+            geoResult.classList.add('is-hidden');
+
+            if (!navigator.geolocation) {
+                geoError.textContent = "瀏覽器不支援地理定位。";
+                geoError.classList.remove('is-hidden');
+                btnGeo.classList.remove('is-loading');
+                return;
+            }
+
+            const options = {
+                enableHighAccuracy: true, // 要求高精確度
+                timeout: 10000,           // 10秒後逾時
+                maximumAge: 0             // 不使用快取
+            };
+
+            navigator.geolocation.getCurrentPosition(
+                (position) => {
+                    document.getElementById('lat').textContent = position.coords.latitude.toFixed(6);
+                    document.getElementById('lng').textContent = position.coords.longitude.toFixed(6);
+                    // 顯示精確度
+                    geoAcc.textContent = `(精確度: ±${Math.round(position.coords.accuracy)} 公尺)`;
+
+                    geoResult.classList.remove('is-hidden');
+                    btnGeo.classList.remove('is-loading');
+                },
+                (err) => {
+                    console.error(err);
+                    let msg = `定位失敗 (${err.code}): ${err.message}`;
+                    if (err.code === 1) msg = "使用者拒絕定位授權。請至設定開啟。";
+                    if (err.code === 3) msg = "定位逾時，請至室外或訊號較佳處重試。";
+                    if (!window.isSecureContext) msg = "錯誤：定位功能需要 HTTPS 連線。";
+
+                    geoError.textContent = msg;
+                    geoError.classList.remove('is-hidden');
+                    btnGeo.classList.remove('is-loading');
+                },
+                options
+            );
+        });
+
+        // --- 功能 2: 手電筒 ---
+        const btnTorch = document.getElementById('btn-torch');
+        btnTorch.addEventListener('click', async () => {
+            if (isSosActive) stopSOS();
+
+            // 先嘗試初始化以觸發權限請求
+            const videoTrack = await initCamera();
+            if (!videoTrack) return;
+
+            await toggleTorch(!isTorchOn);
+
+            if (isTorchOn) {
+                btnTorch.classList.remove('is-light');
+                btnTorch.classList.add('is-focused');
+                btnTorch.innerHTML = '<span class="icon"><i class="fas fa-lightbulb"></i></span><span>已開啟</span>';
+            } else {
+                btnTorch.classList.add('is-light');
+                btnTorch.classList.remove('is-focused');
+                btnTorch.innerHTML = '<span class="icon"><i class="fas fa-power-off"></i></span><span>開關手電筒</span>';
+            }
+        });
+
+        // --- 功能 3: SOS (邏輯不變，僅需確保呼叫 initCamera) ---
+        const btnSos = document.getElementById('btn-sos');
+
+        function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+        async function runSOS() {
+            const videoTrack = await initCamera();
+            if (!videoTrack) return; // 如果相機失敗，就不跑 SOS
+
+            isSosActive = true;
+            btnSos.classList.add('is-danger');
+            btnSos.classList.remove('is-outlined');
+            btnSos.innerHTML = '<span class="icon"><i class="fas fa-stop"></i></span><span>停止 SOS</span>';
+
+            (async function loop() {
+                if (!isSosActive) return;
+                // S (...)
+                for (let i = 0; i < 3; i++) { if (!isSosActive) break; await toggleTorch(true); await sleep(200); if (!isSosActive) break; await toggleTorch(false); await sleep(200); }
+                await sleep(400);
+                // O (---)
+                for (let i = 0; i < 3; i++) { if (!isSosActive) break; await toggleTorch(true); await sleep(600); if (!isSosActive) break; await toggleTorch(false); await sleep(200); }
+                await sleep(400);
+                // S (...)
+                for (let i = 0; i < 3; i++) { if (!isSosActive) break; await toggleTorch(true); await sleep(200); if (!isSosActive) break; await toggleTorch(false); await sleep(200); }
+                await sleep(1500);
+
+                if (isSosActive) loop();
+            })();
+        }
+
+        function stopSOS() {
+            isSosActive = false;
+            toggleTorch(false);
+            btnSos.classList.remove('is-danger');
+            btnSos.classList.add('is-outlined');
+            btnSos.innerHTML = '<span class="icon"><i class="fas fa-bullseye"></i></span><span>啟動 SOS 閃光</span>';
+        }
+
+        btnSos.addEventListener('click', () => {
+            if (isSosActive) stopSOS();
+            else {
+                if (isTorchOn) toggleTorch(false);
+                runSOS();
+            }
+        });
+
+        // --- 功能 4: 救護車 (邏輯不變) ---
+        const btnSiren = document.getElementById('btn-siren');
+        function startSiren() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            osc = audioCtx.createOscillator();
+            gainNode = audioCtx.createGain();
+            osc.type = 'square';
+            osc.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            const now = audioCtx.currentTime;
+            osc.start(now);
+            gainNode.gain.setValueAtTime(0.3, now);
+            let high = false;
+            osc.frequency.setValueAtTime(600, now);
+            sirenInterval = setInterval(() => {
+                const time = audioCtx.currentTime;
+                if (high) osc.frequency.linearRampToValueAtTime(600, time + 0.8);
+                else osc.frequency.linearRampToValueAtTime(1200, time + 0.8);
+                high = !high;
+            }, 900);
+            isSirenPlaying = true;
+            btnSiren.classList.remove('is-outlined');
+            btnSiren.classList.add('is-primary');
+            btnSiren.innerHTML = '<span class="icon"><i class="fas fa-stop-circle"></i></span><span>停止警笛</span>';
+        }
+
+        function stopSiren() {
+            if (osc) { try { osc.stop(); osc.disconnect(); } catch (e) { } }
+            clearInterval(sirenInterval);
+            isSirenPlaying = false;
+            btnSiren.classList.add('is-outlined');
+            btnSiren.classList.remove('is-primary');
+            btnSiren.innerHTML = '<span class="icon"><i class="fas fa-volume-up"></i></span><span>播放警笛</span>';
+        }
+
+        btnSiren.addEventListener('click', () => {
+            if (isSirenPlaying) stopSiren();
+            else startSiren();
+        });
+    </script>
+</body>
+
+</html>
